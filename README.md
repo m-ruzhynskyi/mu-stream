@@ -1,0 +1,53 @@
+# MU Stream
+
+Робочий стіл Windows-ПК у вікні Mac: приймає відео та звук від [Sunshine](https://github.com/LizardByte/Sunshine), надсилає клавіші й мишу.
+Лише Apple silicon, macOS 15 і новіша.
+
+*A small macOS client for Sunshine (Windows PC desktop in a Mac window), built on moonlight-common-c. GPL-3.0.
+Build instructions are below; the code and comments are in Ukrainian.*
+
+**Ліцензія — GPL-3.0** (`LICENSE`). Складники та їхні ліцензії — `THIRD_PARTY.md`, тексти ліцензій — `Vendor/`.
+
+MU Stream — окрема програма. Її ж вкладено в Mac Utils (`Mac Utils.app/Contents/Helpers/MU Stream.app`): Mac Utils
+запускає її окремим процесом і керує нею рядками JSON (`--control`). Коду Mac Utils тут немає, і MU Stream його не лінкує.
+
+## Версії
+
+Тег `v<версія>` — рівно той код, з якого зібрано MU Stream цієї версії (версія — `CFBundleShortVersionString` в `Info.plist`,
+у Mac Utils — «Параметри → Windows-ПК → Робочий стіл ПК → О компоненте → Исходный код»).
+Список: https://github.com/m-ruzhynskyi/mu-stream/tags
+
+## Збірка
+
+```bash
+brew install openssl@3 opus
+./build.sh          # build/MU Stream.app, підпис ad-hoc
+swift test          # мережа — лише 127.0.0.1; вікна не показуються, звук не грає
+```
+
+OpenSSL і Opus з Homebrew зібрані під версію macOS, на якій їх встановлено, тож і програма працює від цієї версії.
+Для випуску їх треба зібрати самим під старішу macOS.
+
+## Будова
+
+- `Vendor/` — moonlight-common-c, enet, nanors без змін; оновлення — `scripts/vendor.sh`.
+- `Sources/MUStreamCore` — логіка без системи: стан сеансу, клавіші, протокол керування, розбір відповідей ПК.
+- `Sources/CStreamGlue`, `Sources/MUStreamEngine` — запити до Sunshine, зв’язування, відео (VideoToolbox), звук (Opus).
+- `Sources/MUStream` — вікна.
+
+## Запуск
+
+- без аргументів — вікно підключення;
+- `--connect <адреса>` — одразу, з останніми параметрами;
+- `--help`, `--self-test` — відповідь у термінал, без вікон, мережі та звуку;
+- `--control` — рядки JSON через stdin/stdout: команди `connect`, `disconnect`, `show`, `quit`, `lock`; події `hello`, `state`, `stats`, `notice`, `closed`, `disconnect-requested`
+  (`Sources/MUStreamCore/ControlProtocol.swift`).
+
+Під час сеансу ⌃⌥⇧Q відключає, ⌃⌥⇧F перемикає повний екран, ⌃⌥⇧M вмикає й вимикає захоплення миші — одне налаштування, воно зберігається (увімкнено: на весь екран захоплено одразу, у вікні — клацанням; повний екран сам його не вмикає). «Завершити сеанс на ПК» у меню закриває робочий стіл на ПК.
+
+Клавіші — як у Moonlight із Mac Utils: ⌘C → Ctrl+C, ⌘← → Home, ⌥← → Ctrl+←, ⌘ окремо — «Пуск», ⌥⇧ — Alt+Shift.
+Сполучення мови Mac (типово ⌃Space, ⌃⌥Space) і ⌥⌘D, поки фокус у вікні з картинкою, забираються в macOS (лише на цей час,
+налаштування не змінюються): мова перемикається на ПК (Win+Space), а не на Mac, ⌥⌘D — Win+D.
+
+Свій ключ і сертифікати зв’язаних ПК — `~/Library/Application Support/MU Stream/`, журнал — `~/Library/Logs/MU Stream/last.log`.
+Файли Moonlight програма не читає.

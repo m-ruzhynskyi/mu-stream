@@ -1,0 +1,408 @@
+import CoreGraphics
+import XCTest
+@testable import MUStreamCore
+
+final class SessionMachineTests: XCTestCase {
+    private func run(_ events: [SessionEvent]) -> SessionMachine {
+        var machine = SessionMachine()
+        events.forEach { machine.apply($0) }
+        return machine
+    }
+
+    func testFirstConnectionWithPairing() {
+        var machine = SessionMachine()
+        var seen: [String] = []
+        for event in [SessionEvent.start, .needsPairing(pin: "0417"), .paired, .launching, .stage("RTSP"), .stage("відео"), .connected, .firstFrame] where machine.apply(event) {
+            seen.append(machine.state.name)
+        }
+        XCTAssertEqual(seen, ["checking", "pairing", "checking", "launching", "connecting", "connecting", "waiting-for-video", "streaming"])
+        XCTAssertTrue(machine.state.isActive)
+    }
+
+    func testFirstReasonWins() {
+        var machine = run([.start, .launching, .stage("RTSP"), .finish(.failed(.noVideo))])
+        XCTAssertFalse(machine.apply(.finish(.user)))
+        XCTAssertFalse(machine.apply(.connected))
+        XCTAssertFalse(machine.apply(.firstFrame))
+        XCTAssertEqual(machine.state, .ended(.failed(.noVideo)))
+        XCTAssertTrue(machine.apply(.start), "після завершення можна почати знову")
+        XCTAssertEqual(machine.state, .checking)
+    }
+
+    func testFrameBeforeConnectedKeepsStreaming() {
+        var machine = run([.start, .launching, .stage("відео"), .firstFrame])
+        XCTAssertEqual(machine.state, .streaming)
+        XCTAssertFalse(machine.apply(.connected))
+        XCTAssertFalse(machine.apply(.stage("звук")))
+        XCTAssertEqual(machine.state, .streaming)
+    }
+
+    func testOutOfOrderEventsAreIgnored() {
+        XCTAssertEqual(run([.connected, .firstFrame, .finish(.user)]).state, .idle)
+        XCTAssertEqual(run([.start, .firstFrame]).state, .checking)
+        XCTAssertEqual(run([.start, .start]).state, .checking)
+    }
+
+    func testTerminationCodes() {
+        XCTAssertEqual(StreamFailure.termination(0), .host)
+        XCTAssertEqual(StreamFailure.termination(-100), .failed(.noVideo))
+        XCTAssertEqual(StreamFailure.termination(-101), .failed(.noVideo))
+        XCTAssertEqual(StreamFailure.termination(60), .failed(.connectionLost(60)))
+    }
+}
+
+final class ControlProtocolTests: XCTestCase {
+    private func command(_ text: String) -> ControlCommand? { ControlCommand(line: Data(text.utf8)) }
+    private func json(_ event: ControlEvent) -> [String: Any] { (try? JSONSerialization.jsonObject(with: event.line)) as? [String: Any] ?? [:] }
+
+    func testCommands() {
+        XCTAssertEqual(command(#"{"cmd":"disconnect"}"#), .disconnect)
+        XCTAssertEqual(command(#"{"cmd":"quit","future":1}"#), .quit, "нові поля не заважають")
+        var settings = StreamSettings()
+        settings.width = 2560
+        settings.height = 1664
+        XCTAssertEqual(command(#"{"cmd":"connect","host":"pc","settings":{"width":2560,"height":1664}}"#), .connect(host: "pc", settings: settings))
+        XCTAssertEqual(command(#"{"cmd":"connect","host":"pc"}"#), .connect(host: "pc", settings: StreamSettings()))
+        for bad in [#"{"cmd":"connect"}"#, #"{"cmd":"format-disk"}"#, "{", "", "[]"] { XCTAssertNil(command(bad), bad) }
+    }
+
+    func testSettingsAreClamped() {
+        guard case let .connect(_, s, _)? = command(#"{"cmd":"connect","host":"pc","settings":{"width":99999,"height":1081,"fps":0,"bitrateKbps":-5}}"#) else { return XCTFail() }
+        XCTAssertEqual([s.width, s.height, s.fps, s.bitrateKbps], [7680, 1080, 10, 500])
+    }
+
+    func testEvents() {
+        XCTAssertEqual(json(.hello)["version"] as? Int, 1)
+        XCTAssertEqual(json(.state(.pairing(pin: "0417")))["pin"] as? String, "0417")
+        let failed = json(.state(.ended(.failed(.wrongPIN))))
+        XCTAssertEqual(failed["state"] as? String, "ended")
+        XCTAssertEqual(failed["reason"] as? String, "wrong-pin")
+        XCTAssertNotNil(failed["message"])
+        XCTAssertNil(json(.state(.streaming))["pin"])
+        XCTAssertFalse(ControlEvent.state(.ended(.failed(.hostError(5, "a\nb")))).line.contains(0x0A), "подія — рівно один рядок")
+        XCTAssertEqual(json(.notice("ПК не закрив сеанс")) as NSDictionary, ["event": "notice", "message": "ПК не закрив сеанс"])
+        XCTAssertEqual(json(.closed) as NSDictionary, ["event": "closed"])
+        let numbered = try? JSONSerialization.jsonObject(with: ControlEvent.state(.streaming).line(session: 4)) as? NSDictionary
+        XCTAssertEqual(numbered, ["event": "state", "state": "streaming", "session": 4])
+        XCTAssertNil((try? JSONSerialization.jsonObject(with: ControlEvent.hello.line(session: 4)) as? [String: Any])?["session"])
+        XCTAssertEqual(command(#"{"cmd":"connect","host":"pc","id":9}"#), .connect(host: "pc", settings: StreamSettings(), id: 9))
+        XCTAssertEqual(command(#"{"cmd":"lock"}"#), .lock)
+        XCTAssertEqual(json(.disconnectRequested) as NSDictionary, ["event": "disconnect-requested"])
+    }
+
+    func testLineBuffer() {
+        var buffer = LineBuffer(limit: 10)
+        XCTAssertEqual(buffer.append(Data("ab".utf8)), [])
+        XCTAssertEqual(buffer.append(Data("c\nde\n\nf".utf8)), [Data("abc".utf8), Data("de".utf8)])
+        XCTAssertEqual(buffer.append(Data("\n".utf8)), [Data("f".utf8)])
+        XCTAssertEqual(buffer.append(Data("0123456789ABC".utf8)), [])
+        XCTAssertEqual(buffer.append(Data("DEF\nok\n".utf8)), [Data("ok".utf8)], "надто довгий рядок пропущено цілком")
+    }
+}
+
+final class HostReplyTests: XCTestCase {
+    private func reply(_ xml: String) throws -> HostReply { try HostReply(Data(xml.utf8)) }
+
+    func testServerInfo() throws {
+        let busy = #"<?xml version="1.0"?><root status_code="200"><hostname>ПК</hostname><appversion>7.1.431.-1</appversion><HttpsPort>47984</HttpsPort><ServerCodecModeSupport>2163457</ServerCodecModeSupport><PairStatus>1</PairStatus><currentgame>42</currentgame><state>SUNSHINE_SERVER_BUSY</state></root>"#
+        var info = try ServerInfo(reply(busy))
+        XCTAssertEqual([info.name, info.appVersion], ["ПК", "7.1.431.-1"])
+        XCTAssertEqual([info.currentGame, Int(info.codecModes), Int(info.httpsPort)], [42, 2163457, 47984])
+        XCTAssertTrue(info.paired)
+        info = try ServerInfo(reply(busy.replacingOccurrences(of: "_BUSY", with: "_FREE")))
+        XCTAssertEqual(info.currentGame, 0, "вільний ПК: currentgame не має значення")
+        XCTAssertThrowsError(try ServerInfo(reply(#"<root status_code="200"><hostname>x</hostname></root>"#)))
+    }
+
+    func testErrors() {
+        XCTAssertThrowsError(try reply(#"<root status_code="401" status_message="not authorized"/>"#)) {
+            XCTAssertEqual($0 as? HostReply.Failure, .init(code: 401, message: "not authorized"))
+        }
+        for bad in ["", "<html>", "<root></root>", #"<root status_code="200"><a>"#] { XCTAssertThrowsError(try reply(bad), bad) }
+    }
+
+    /// Усе, що ПК може написати у відповідях, показується чи йде далі лише перевіреним.
+    func testHostileValues() throws {
+        func info(_ fields: String) throws -> ServerInfo { try ServerInfo(reply("<root status_code=\"200\"><appversion>7.1.431.-1</appversion>\(fields)</root>")) }
+        XCTAssertEqual(try info("<hostname>a\nb&#x202E;c</hostname>").name, "a b c", "без переведень рядка й невидимих символів")
+        XCTAssertEqual(try info("<hostname>\(String(repeating: "x", count: 100_000))</hostname>").name.count, 100)
+        for port in ["0", "-1", "65536", "99999999999999999999", "abc", ""] { XCTAssertEqual(try info("<HttpsPort>\(port)</HttpsPort>").httpsPort, 47984, port) }
+        for modes in ["-9223372036854775808", "9223372036854775807", "99999999999999999999", "x"] { _ = try info("<ServerCodecModeSupport>\(modes)</ServerCodecModeSupport>") }
+        XCTAssertEqual(try info("<state>SUNSHINE_SERVER_BUSY</state><currentgame>99999999999999999999</currentgame>").currentGame, 0)
+        XCTAssertEqual(try info("<GfeVersion>1.2\r\nX: y</GfeVersion>").gfeVersion, "")
+        for version in ["7.1\r\nX: y", "seven", "7.1.431.-1.5", String(repeating: "9", count: 50)] {
+            XCTAssertThrowsError(try ServerInfo(reply("<root status_code=\"200\"><appversion>\(version)</appversion></root>")), version)
+        }
+        XCTAssertThrowsError(try reply("<root status_code=\"5\" status_message=\"a&#10;b\(String(repeating: "c", count: 5000))\"/>")) {
+            let message = ($0 as? HostReply.Failure)?.message ?? ""
+            XCTAssertTrue(message.hasPrefix("a b") && message.count <= 200, message)
+        }
+        XCTAssertEqual(try reply(#"<root status_code="200"><App><ID>-1</ID></App><App><ID>0</ID></App><App><ID>99999999999</ID></App></root>"#).apps, [])
+        XCTAssertThrowsError(try reply(#"<root status_code="200">"# + String(repeating: "<a>", count: 100_000)), "глибокий XML")
+    }
+
+    func testSessionURL() throws {
+        func url(_ text: String) throws -> String? { try ServerInfo.sessionURL(reply("<root status_code=\"200\"><sessionUrl0>\(text)</sessionUrl0></root>")) }
+        XCTAssertNil(try url(""))
+        for good in ["rtsp://192.0.2.1:48010", "rtspenc://[2001:db8::1]:48010"] { XCTAssertEqual(try url(good), good) }
+        for bad in ["http://192.0.2.1:1", "rtsp://a b:1", "rtsp://a:1&#13;&#10;X: y", "rtsp://" + String(repeating: "a", count: 300)] { XCTAssertThrowsError(try url(bad), bad) }
+    }
+
+    func testApps() throws {
+        let apps = try reply(#"<root status_code="200"><App><AppTitle>Гра &amp; Ко</AppTitle><ID>7</ID></App><App><AppTitle/><ID>9</ID></App><App><AppTitle>без ID</AppTitle></App><App><AppTitle>Desktop</AppTitle><ID>1</ID></App></root>"#).apps
+        XCTAssertEqual(apps, [HostApp(id: 7, title: "Гра & Ко"), HostApp(id: 9, title: ""), HostApp(id: 1, title: "Desktop")])
+        XCTAssertEqual(HostApp.find("", in: apps)?.id, 1)
+        XCTAssertEqual(HostApp.find("desktop", in: apps)?.id, 1)
+        XCTAssertNil(HostApp.find("Steam", in: apps))
+        XCTAssertNil(HostApp.find("", in: []))
+    }
+
+    func testHTTP() throws {
+        func body(_ raw: String) throws -> String { String(decoding: try HTTPReply(raw: Data(raw.utf8)).body, as: UTF8.self) }
+        XCTAssertEqual(try body("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcd"), "abc")
+        XCTAssertEqual(try body("HTTP/1.1 200 OK\r\n\r\nrest"), "rest")
+        XCTAssertEqual(try body("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=1\r\nde\r\n0\r\n\r\n"), "abcde")
+        XCTAssertEqual(try HTTPReply(raw: Data("HTTP/1.0 404 Not Found\r\n\r\n".utf8)).status, 404)
+        for bad in ["", "HTTP/1.1 200 OK", "SSH-2.0\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc",
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nff\r\nabc\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\nabc", "HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775807\r\n\r\nabc",
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\nabc\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-5\r\nabc\r\n"] {
+            XCTAssertThrowsError(try body(bad), bad)
+        }
+    }
+
+    /// Уперше — рідна роздільність панелі, а не масштабована macOS.
+    func testNativeMode() {
+        let modes = [NativeMode.Mode(width: 3420, height: 2224, flags: 0), NativeMode.Mode(width: 2560, height: 1664, flags: 0x0200_0003),
+                     NativeMode.Mode(width: 1710, height: 1112, flags: 0)]
+        XCTAssertEqual(NativeMode.pick(modes)?.width, 2560)
+        XCTAssertEqual(NativeMode.pick(modes)?.height, 1664)
+        XCTAssertNil(NativeMode.pick([NativeMode.Mode(width: 1920, height: 1080, flags: 0), NativeMode.Mode(width: 6016, height: 3384, flags: 0)]),
+                     "без позначки — не найбільший буфер HiDPI, а пікселі екрана")
+        XCTAssertEqual(NativeMode.pick([NativeMode.Mode(width: 2561, height: 1665, flags: 0x0200_0000)])?.width, 2560, "сторони парні")
+        XCTAssertNil(NativeMode.pick([]))
+    }
+
+    func testLaunchQuery() {
+        var settings = StreamSettings()
+        settings.width = 2560
+        settings.height = 1664
+        let query = LaunchRequest.query(appID: 5, settings: settings, surroundInfo: 196_610, key: Data([0x0A, 0xFF]), iv: Data([0xFF, 0xFF, 0xFF, 0xFE, 1, 2]), extra: "&corever=1")
+        // Рядок Moonlight-qt для Sunshine з типовими налаштуваннями: SOPS увімкнено, звук на Mac, без HDR і геймпадів.
+        XCTAssertEqual(query, "appid=5&mode=2560x1664x60&additionalStates=1&sops=1&rikey=0aff&rikeyid=-2&localAudioPlayMode=0"
+                       + "&surroundAudioInfo=196610&remoteControllersBitmap=0&gcmap=0&gcpersist=0&corever=1")
+    }
+
+    func testAddress() {
+        XCTAssertEqual(HostAddress(" pc.local ")?.host, "pc.local")
+        XCTAssertEqual(HostAddress("pc:1234")?.port, 1234)
+        XCTAssertEqual(HostAddress("192.0.2.5")?.port, 47989)
+        XCTAssertEqual(HostAddress("[2001:db8::1]:99")?.port, 99)
+        XCTAssertEqual(HostAddress("2001:db8::1")?.host, "2001:db8::1")
+        for bad in ["", " ", "pc:", "pc:0", "pc:99999", "a b", "pc/../x", "pc?x=1", "-oProxy", "pc\r\nHost: x", "[::1"] { XCTAssertNil(HostAddress(bad), bad) }
+        XCTAssertTrue(HostAddress("100.64.0.1")!.isTailscale)
+        XCTAssertTrue(HostAddress("pc.example.ts.net")!.isTailscale)
+        XCTAssertFalse(HostAddress("100.128.0.1")!.isTailscale)
+        XCTAssertFalse(HostAddress("192.168.1.2")!.isTailscale)
+    }
+}
+
+final class MediaTests: XCTestCase {
+    func testAnnexB() {
+        let data = Data([0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 0, 0, 3, 4])
+        XCTAssertEqual(AnnexB.split(data), [Data([0x67, 1, 2]), Data([0x68, 3]), Data([0x65, 0, 0, 3, 4])])
+        XCTAssertEqual(AnnexB.lengthPrefixed(Data([0, 0, 1, 9, 8])), Data([0, 0, 0, 2, 9, 8]))
+        XCTAssertEqual(AnnexB.split(Data()), [])
+        XCTAssertEqual(AnnexB.split(Data([1, 2, 3])), [], "без коду початку блоків немає")
+        XCTAssertEqual(AnnexB.split(Data([0, 0, 1])), [])
+    }
+
+    func testPointer() {
+        // Вікно ширше за картинку: поля ліворуч і праворуч.
+        let m = PointerMapper(view: CGSize(width: 2000, height: 1000), stream: CGSize(width: 1600, height: 1000))
+        XCTAssertEqual(m.video, CGRect(x: 200, y: 0, width: 1600, height: 1000))
+        XCTAssertEqual(m.position(CGPoint(x: 1000, y: 500)), .init(x: 800, y: 500, width: 1600, height: 1000))
+        XCTAssertEqual(m.position(CGPoint(x: 0, y: -50)), .init(x: 0, y: 0, width: 1600, height: 1000))
+        XCTAssertEqual(m.position(CGPoint(x: 9999, y: 9999)), .init(x: 1599, y: 999, width: 1600, height: 1000))
+        XCTAssertFalse(m.contains(CGPoint(x: 100, y: 10)))
+        XCTAssertNil(PointerMapper(view: .zero, stream: CGSize(width: 1, height: 1)).position(.zero))
+    }
+
+    func testScroll() {
+        var s = ScrollAccumulator()
+        var total = 0
+        for _ in 0..<400 { total += Int(s.add(dx: 0, dy: 0.1, precise: true).y) }
+        XCTAssertEqual(total, 120, accuracy: 1, "повільний рух не губиться")
+        XCTAssertEqual(s.add(dx: 0, dy: 10, precise: false).y, 120, "колесо — не більше поділки за подію")
+        XCTAssertEqual(s.add(dx: 1, dy: 0, precise: false).x, -120)
+        XCTAssertEqual(s.add(dx: .nan, dy: .infinity, precise: true).y, 0)
+    }
+
+    func testStats() {
+        var meter = StatsMeter(now: 0)
+        _ = meter.snapshot(now: 0, rttMs: nil, bytes: .max - 99)
+        for n in Int32(1)...60 where n != 30 { meter.received(frame: n); meter.decoded(seconds: 0.004) }
+        let stats = meter.snapshot(now: 1, rttMs: 24, bytes: 124_900)
+        XCTAssertEqual(stats.fps, 59, accuracy: 0.01)
+        XCTAssertEqual(stats.lossPercent, 100.0 / 60, accuracy: 0.01)
+        XCTAssertEqual(stats.decodeMs, 4, accuracy: 0.01)
+        XCTAssertEqual(stats.mbps, 1, accuracy: 0.01, "лічильник байтів перейшов через нуль")
+        XCTAssertEqual(stats.line, "59 к/с · 24 мс · втрати 2 %")
+        XCTAssertEqual(meter.snapshot(now: 2, rttMs: nil, bytes: 124_900).line, "0 к/с · втрати 0 %")
+    }
+
+    /// Номер кадру — число від ПК. Раніше пара `0x7FFFFFFF`, `0x80000000` зупиняла програму.
+    func testAnyFrameNumberIsSafe() {
+        func lost(_ frames: [Int32]) -> Int {
+            var meter = StatsMeter(now: 0)
+            frames.forEach { meter.received(frame: $0) }
+            for _ in 0..<1000 { meter.decoded(seconds: 0) }
+            let percent = meter.snapshot(now: 1, rttMs: nil, bytes: 0).lossPercent
+            return Int((1000 * percent / (100 - percent)).rounded())
+        }
+        XCTAssertEqual(lost([.max, .min, .min + 1]), 0, "лічильник перейшов через межу — кадри йдуть підряд")
+        XCTAssertEqual(lost([.max - 1, .min + 1]), 2)
+        XCTAssertEqual(lost([1, .max]), 1000, "один стрибок — не більше 1000")
+        XCTAssertEqual(lost([5, 4, 5, 6]), 0, "старий номер не рахується")
+        let edges: [Int32] = [.min, .min + 1, -1, 0, 1, .max - 1, .max]
+        for a in edges { for b in edges { for c in edges { _ = lost([a, b, c]) } } }
+    }
+
+    func testAudioQueue() {
+        var queue = AudioQueue(channels: 2, prebuffer: 4, target: 6, limit: 10)
+        func push(_ frames: Int, from: Int) { (0..<frames * 2).map { Float(from + $0 / 2) }.withUnsafeBufferPointer { queue.push($0) } }
+        func pull(_ frames: Int) -> [Float] {
+            var out = [Float](repeating: -1, count: frames * 2)
+            out.withUnsafeMutableBufferPointer { queue.pull(into: $0) }
+            return stride(from: 0, to: out.count, by: 2).map { out[$0] }
+        }
+        push(2, from: 1)
+        XCTAssertEqual(pull(2), [0, 0], "чекає на запас")
+        push(2, from: 3)
+        XCTAssertEqual(pull(3), [1, 2, 3])
+        XCTAssertEqual(pull(2), [4, 0], "бракує — тиша")
+        push(8, from: 10)
+        push(4, from: 18)
+        XCTAssertEqual(queue.frames, 6, "накопичилося забагато — старе викинуто")
+        XCTAssertEqual(pull(6), [16, 17, 18, 19, 20, 21])
+    }
+
+    func testMouseCapture() {
+        var mouse = MouseCapture()
+        XCTAssertFalse(mouse.isEnabled, "уперше вимкнено: повний екран сам не захоплює")
+        mouse.windowReady(fullScreen: true, canCapture: true)
+        XCTAssertFalse(mouse.isCaptured, "вимкнено — і на весь екран ні")
+        XCTAssertFalse(mouse.click(fullScreen: true, canCapture: true))
+        XCTAssertFalse(mouse.click(fullScreen: false, canCapture: true), "звичайне клацання")
+
+        mouse = MouseCapture(enabled: true)
+        mouse.windowReady(fullScreen: true, canCapture: false)
+        XCTAssertFalse(mouse.isCaptured, "немає фокуса чи картинки")
+        mouse.windowReady(fullScreen: false, canCapture: true)
+        XCTAssertFalse(mouse.isCaptured, "у вікні само не захоплює — лише клацанням")
+        mouse.windowReady(fullScreen: true, canCapture: true)
+        XCTAssertTrue(mouse.isCaptured, "увімкнено — на весь екран одразу")
+        XCTAssertFalse(mouse.click(fullScreen: true, canCapture: true), "уже захоплено — клацання йде на ПК")
+        mouse.toggle(canCapture: true)
+        XCTAssertFalse(mouse.isCaptured || mouse.isEnabled, "⌃⌥⇧M вимикає")
+        mouse.windowReady(fullScreen: true, canCapture: true)
+        XCTAssertFalse(mouse.isCaptured, "вимкнули самі — після повернення не захоплює")
+        mouse.toggle(canCapture: false)
+        XCTAssertTrue(mouse.isEnabled && !mouse.isCaptured, "увімкнули без фокуса — захопить, коли повернеться")
+        mouse.windowReady(fullScreen: true, canCapture: true)
+        XCTAssertTrue(mouse.isCaptured)
+        mouse.release()
+        XCTAssertTrue(mouse.isEnabled, "втрата фокуса вибору не змінює")
+        mouse.toggle(canCapture: true)
+        XCTAssertTrue(mouse.isCaptured && mouse.isEnabled, "вільний курсор ⌃⌥⇧M захоплює, а не вимикає")
+        mouse.release()
+        XCTAssertFalse(mouse.click(fullScreen: false, canCapture: false))
+        XCTAssertTrue(mouse.click(fullScreen: false, canCapture: true))
+
+        mouse.suspend()
+        XCTAssertTrue(mouse.isSuspended && !mouse.isCaptured)
+        mouse.windowReady(fullScreen: true, canCapture: true)
+        XCTAssertFalse(mouse.isCaptured, "курсор у macOS: фокус і зміна вікна його не забирають")
+        mouse.release()
+        mouse.windowReady(fullScreen: true, canCapture: true)
+        XCTAssertTrue(mouse.isCaptured && !mouse.isSuspended)
+        mouse.release()
+        mouse.suspend()
+        XCTAssertFalse(mouse.isSuspended, "вільний курсор віддавати нема чого")
+    }
+
+    func testMouseWatch() {
+        var watch = MouseWatch(moves: 10, received: 5)
+        XCTAssertFalse(watch.isLost(moves: 10, received: 5, overlays: [9]), "список ще не прочитано")
+        watch.saw([7])
+        watch.saw([7, 8])
+        XCTAssertFalse(watch.isLost(moves: 10, received: 5, overlays: [7]), "миша стоїть")
+        XCTAssertFalse(watch.isLost(moves: 90, received: 6, overlays: [7]), "події зливаються, але доходять")
+        XCTAssertFalse(watch.isLost(moves: 95, received: 6, overlays: []), "одна подія ще в черзі")
+        XCTAssertFalse(watch.isLost(moves: 99, received: 7, overlays: []))
+        XCTAssertFalse(watch.isLost(moves: 110, received: 7, overlays: []))
+        XCTAssertTrue(watch.isLost(moves: 120, received: 7, overlays: []), "рухи йдуть повз вікно")
+        XCTAssertTrue(watch.isCovered(by: [7, 8]), "нове вікно поверх нашого")
+        XCTAssertFalse(watch.isCovered(by: [7]))
+    }
+
+    func testReleaseLiftedKeys() {
+        var keys = KeyTranslator()
+        _ = keys.keyDown(13, mods: [])            // W
+        _ = keys.keyDown(0, mods: [])             // A
+        _ = keys.flagsChanged(56, mods: .shift, time: 0)
+        XCTAssertEqual(keys.releaseLifted(isDown: { $0 == 13 }, mods: .shift), [.release(PCKey(0x41))], "A відпустили, W і ⇧ тримають")
+        XCTAssertEqual(keys.releaseLifted(isDown: { $0 == 13 }, mods: .shift), [])
+        XCTAssertEqual(keys.releaseLifted(isDown: { _ in false }, mods: []), [.release(PCKey(0x57)), .release(.shift)])
+        XCTAssertTrue(keys.isIdle)
+    }
+
+    func testSystemOverlays() {
+        let frame = CGRect(x: 0, y: 0, width: 1710, height: 1112), dock: Int32 = 50, other: Int32 = 60
+        func w(_ n: Int, _ owner: Int32, _ bounds: CGRect, layer: Int = 20, alpha: Double = 1) -> MouseWatch.Window {
+            MouseWatch.Window(number: n, owner: owner, layer: layer, alpha: alpha, bounds: bounds)
+        }
+        let windows = [
+            w(1, dock, frame),                                                     // Mission Control
+            w(2, dock, CGRect(x: 1310, y: 0, width: 400, height: 1112)),          // Центр сповіщень
+            w(3, dock, frame, alpha: 0),                                           // прозоре, лишилося після Mission Control
+            w(4, dock, CGRect(x: 300, y: 1030, width: 1100, height: 80)),         // смуга Dock
+            w(5, dock, CGRect(x: 1310, y: 40, width: 380, height: 90)),           // банер сповіщення
+            w(6, dock, CGRect(x: 1710, y: 0, width: 2560, height: 1440)),         // інший монітор
+            w(7, dock, frame, layer: -2147483624),                                 // шпалери
+            w(8, other, frame),                                                    // чужа програма
+        ]
+        XCTAssertEqual(MouseWatch.overlays(windows, owners: [dock], over: frame), [1, 2])
+    }
+
+    func testWarpOnlyNearTheEdges() {
+        let window = CGRect(x: 100, y: 0, width: 1600, height: 1000)
+        XCTAssertFalse(MouseCapture.needsWarp(CGPoint(x: 800, y: 400), in: window))
+        for point in [CGPoint(x: 100, y: 0), CGPoint(x: 900, y: 980), CGPoint(x: 5000, y: 500)] { XCTAssertTrue(MouseCapture.needsWarp(point, in: window)) }
+    }
+
+    func testMouseDelta() {
+        var delta = MouseDelta()
+        var sum = 0
+        for _ in 0..<10 { sum += Int(delta.add(dx: 0.3, dy: 0).x) }
+        XCTAssertEqual(sum, 3, accuracy: 1, "повільний рух не губиться")
+        let big = delta.add(dx: 1e9, dy: -1e9)
+        XCTAssertEqual([big.x, big.y], [32767, -32767])
+        let bad = delta.add(dx: .nan, dy: .infinity)
+        XCTAssertEqual([bad.x, bad.y], [0, 0])
+    }
+
+    func testLaunchPlan() {
+        var settings = StreamSettings()
+        let wanted = LaunchedMode(appID: 5, settings: settings)
+        XCTAssertEqual(LaunchPlan.choose(currentGame: 0, wanted: wanted, launched: wanted), .launch, "на ПК нічого не відкрито")
+        XCTAssertEqual(LaunchPlan.choose(currentGame: 5, wanted: wanted, launched: wanted), .resume)
+        XCTAssertEqual(LaunchPlan.choose(currentGame: 5, wanted: wanted, launched: nil), .ask, "запустив інший клієнт — спитати")
+        XCTAssertEqual(LaunchPlan.choose(currentGame: 9, wanted: wanted, launched: nil), .launch, "чужу програму не закриваємо")
+        settings.fps = 120
+        XCTAssertEqual(LaunchPlan.choose(currentGame: 5, wanted: LaunchedMode(appID: 5, settings: settings), launched: wanted), .restart)
+        settings.fps = 60
+        settings.bitrateKbps = 5000
+        XCTAssertEqual(LaunchPlan.choose(currentGame: 5, wanted: LaunchedMode(appID: 5, settings: settings), launched: wanted), .resume, "бітрейт — не режим дисплея")
+    }
+}
