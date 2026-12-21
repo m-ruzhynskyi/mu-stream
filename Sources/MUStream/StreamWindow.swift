@@ -18,6 +18,9 @@ class StreamWindow: NSWindow, NSWindowDelegate {
     static let captureKey = "captureMouse"
     /// Збережене налаштування; уперше — вимкнено: повний екран сам мишу не захоплює.
     var captureEnabled: Bool { captureStore.object(forKey: Self.captureKey) as? Bool ?? false }
+    /// «Перемикати роздільність екрана Mac» на весь екран (типово так), у тому ж наборі налаштувань.
+    static let switchDisplayKey = "switchDisplayMode"
+    var switchesDisplay: Bool { captureStore.object(forKey: Self.switchDisplayKey) as? Bool ?? true }
     private var cursorGrabbed = false
     private var watch = MouseWatch(moves: 0, received: 0), watchTimer: Timer?, ticks = 0
     /// Останній прочитаний список системних вікон над нашим і номер захоплення, для якого його читали.
@@ -64,6 +67,11 @@ class StreamWindow: NSWindow, NSWindowDelegate {
         }
         panel.isHidden = true
         content.addSubview(panel)
+        dropHint.isHidden = true
+        content.addSubview(dropHint)
+        view.onDragFiles = { [weak self] in self?.dragFiles($0, $1, at: $2) ?? [] }
+        view.onDropFiles = { [weak self] in self?.dropFiles($0, at: $1) ?? false }
+        panel.onCancelFiles = { [weak self] in self?.cancelFilesPressed() }
         view.onMove = { [weak self] in self?.sender.move($0) }
         view.onMoveBy = { [weak self] in self?.sender.move(dx: $0, dy: $1) }
         view.onReturn = { [weak self] in
@@ -261,7 +269,10 @@ class StreamWindow: NSWindow, NSWindowDelegate {
         if hiddenWithApp { makeKeyAndOrderFront(nil) }
         if ended { return }  // вікно вже виходить із власного простору
         screensChanged()  // екрани могли змінитися, поки попереду була інша програма
-        captureIfFullScreen()  // вікно могло стати ключовим раніше, ніж програма — активною
+        // Вікно могло стати ключовим раніше, ніж програма — активною: тоді курсор, сполучення й режим екрана — тут.
+        captureIfFullScreen()
+        updateSystemKeys()
+        updateDisplayMode()
     }
 
     /// Сеанс скінчився, поки вікно сховане у власному просторі, і вихід звідти ще не почався.
@@ -295,7 +306,7 @@ class StreamWindow: NSWindow, NSWindowDelegate {
     private var takenHotKeys: [Int] = []
 
     private func updateSystemKeys() {
-        let want = view.isLive && isOpen && isKey && isAppActive && !hiddenWithApp && !closing && !heldHotKeys.isEmpty
+        let want = view.isLive && isOpen && isKey && isAppActive && !hiddenWithApp && !closing && !systemAway && !heldHotKeys.isEmpty
         guard want != holdsSystemKeys else { return }
         holdsSystemKeys = want
         if want { takenHotKeys = takeHotKeys(heldHotKeys) } else { giveHotKeys(takenHotKeys); takenHotKeys = [] }
@@ -350,6 +361,93 @@ class StreamWindow: NSWindow, NSWindowDelegate {
         updatePanel()
     }
 
+    // MARK: Файли з Finder
+
+    /// Файли передає Mac Utils (MU Link); окрема MU Stream їх не приймає — лише підказує. Межа GPL: тут лише шляхи.
+    var acceptsFiles = false
+    var onFiles: ((ControlEvent) -> Void)?
+    /// Поточне перетягування: чи Mac Utils сказала «приймаю», скільки елементів і що вже пішло подією `move`.
+    private struct Drag { var accepted = false, count: Int, point: StreamPoint?, time: Double }
+    private var drag: Drag?
+    let dropHint = DropHint()
+    /// Годинник подій `move` (тести підміняють).
+    var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
+
+    func dragFiles(_ phase: ControlEvent.DragPhase, _ files: [URL], at p: NSPoint) -> NSDragOperation {
+        if phase == .exit {
+            if let drag { onFiles?(.filesDrag(phase: .exit, count: drag.count, point: nil)) }
+            endDrag()
+            return []
+        }
+        guard view.isLive, !files.isEmpty else { return [] }
+        guard acceptsFiles else {
+            showHint("Файли на ПК передає Mac Utils: відкрийте робочий стіл ПК з неї")
+            return []
+        }
+        // Спершу ввід (курсор ПК за мишею: за ним MU Station вибирає папку), потім подія.
+        let point = follow(p)
+        if phase == .enter || drag == nil {
+            drag = Drag(count: files.count, point: point, time: now())
+            onFiles?(.filesDrag(phase: .enter, count: files.count, point: point))
+            return []
+        }
+        guard var current = drag else { return [] }
+        let moved = switch (current.point, point) {
+        case let (a?, b?): max(abs(a.x - b.x), abs(a.y - b.y)) >= 8
+        case (nil, nil): false
+        default: true
+        }
+        if moved, now() - current.time >= 0.2 {
+            (current.point, current.time) = (point, now())
+            onFiles?(.filesDrag(phase: .move, count: current.count, point: point))
+        }
+        drag = current
+        return current.accepted ? .copy : []
+    }
+
+    /// Кидок — лише якщо в цьому перетягуванні Mac Utils уже сказала «приймаю»; інакше Finder поверне значки.
+    func dropFiles(_ files: [URL], at p: NSPoint) -> Bool {
+        defer { endDrag() }
+        guard let drag, drag.accepted, view.isLive, !files.isEmpty else { return false }
+        let point = follow(p)
+        onFiles?(ControlEvent.filesDropped(files.map(\.path), point: point, session: nil))
+        return true
+    }
+
+    /// `files-target` від Mac Utils.
+    func filesTarget(on: Bool, text: String?) {
+        guard drag != nil else { return }
+        drag?.accepted = on
+        showHint(text)
+    }
+
+    /// `files-progress` від Mac Utils: рядок і смужка на панелі; `text == nil` — сховати.
+    func filesProgress(text: String?, fraction: Double?, cancel: Bool) {
+        panel.files(text: text, fraction: fraction, cancel: cancel)
+        if text != nil, view.isLive { refreshPanel() } else if !panel.isHidden { placePanel(); showPanel() }
+    }
+
+    var showsFilesProgress: Bool { panel.showsFiles }
+    func cancelFilesPressed() { onFiles?(.filesCancel) }
+
+    private func follow(_ p: NSPoint) -> StreamPoint? {
+        if let position = view.mapper.position(p) { sender.move(position) }
+        return view.mapper.streamPoint(p, stream: view.streamSize)
+    }
+
+    private func endDrag() {
+        drag = nil
+        showHint(nil)
+    }
+
+    private func showHint(_ text: String?) {
+        dropHint.show(text)
+        guard text != nil else { return }
+        let size = dropHint.fittingSize
+        let width = min(size.width, content.bounds.width - 40)
+        dropHint.frame = NSRect(x: ((content.bounds.width - width) / 2).rounded(), y: 24, width: width, height: size.height)
+    }
+
     // MARK: Режим екрана
 
     /// Режими екрана; тести підміняють цілком — справжній екран у тестах не перемикається.
@@ -357,8 +455,11 @@ class StreamWindow: NSWindow, NSWindowDelegate {
         var current: (CGDirectDisplayID) -> DisplayModes.Mode?
         var modes: (CGDirectDisplayID) -> [DisplayModes.Mode]
         var apply: (CGDirectDisplayID, Int32) -> Bool
+        /// `CGRestorePermanentDisplayConfiguration`: запасне повернення, коли за id не вийшло.
+        var restoreAll: () -> Void = {}
     }
-    nonisolated(unsafe) static var displaySystem = DisplaySystem(current: DisplayModeSystem.current, modes: DisplayModeSystem.modes, apply: DisplayModeSystem.apply)
+    nonisolated(unsafe) static var displaySystem = DisplaySystem(current: DisplayModeSystem.current, modes: DisplayModeSystem.modes, apply: DisplayModeSystem.apply,
+                                                                 restoreAll: { CGRestorePermanentDisplayConfiguration() })
     /// Екран перемкнуто на час сеансу: який і з якого режиму.
     private(set) var switchedDisplay: (id: CGDirectDisplayID, original: Int32)?
 
@@ -369,12 +470,16 @@ class StreamWindow: NSWindow, NSWindowDelegate {
     /// На весь екран, з картинкою й фокусом — екран у режимі, де пікселі екрана = пікселі потоку (як Moonlight).
     /// Вихід із повного екрана, втрата фокуса, сховане вікно, кінець картинки чи вікна — колишній режим.
     private func updateDisplayMode() {
-        let want = mode != .window && !leavingSpace && view.isLive && isOpen && isKey && isAppActive && !hiddenWithApp && !closing
+        let want = switchesDisplay && mode != .window && !leavingSpace && view.isLive && isOpen && isKey && isAppActive && !hiddenWithApp && !closing && !systemAway
         let system = Self.displaySystem
         if let switched = switchedDisplay, !want || switched.id != displayID {
-            switchedDisplay = nil
-            let back = system.apply(switched.id, switched.original)
-            StreamLog.shared.write(back ? "екран: колишній режим повернено" : "екран: колишній режим не повернувся (повернеться з виходом із програми)")
+            // Запис стирається лише після повернення: не вдалося (екран зник) — ще раз на зміну екранів, пробудження й активацію.
+            if restore(switched, system) {
+                switchedDisplay = nil
+                StreamLog.shared.write("екран: колишній режим повернено")
+            } else {
+                return StreamLog.shared.write("екран: колишній режим поки не повернувся, спробую ще")
+            }
         }
         guard want, switchedDisplay == nil, let id = displayID, let current = system.current(id),
               let target = DisplayModes.pick(current: current, modes: system.modes(id), stream: (Int(view.streamSize.width), Int(view.streamSize.height)))
@@ -385,13 +490,35 @@ class StreamWindow: NSWindow, NSWindowDelegate {
             + "(було \(current.width)×\(current.height) pt = \(current.pixelWidth)×\(current.pixelHeight) px)")
     }
 
+    /// Колишній режим: за id, а якщо так не вийшло — збережена конфігурація людини (знімає всі наші `forAppOnly`).
+    private func restore(_ switched: (id: CGDirectDisplayID, original: Int32), _ system: DisplaySystem) -> Bool {
+        if system.apply(switched.id, switched.original) { return true }
+        system.restoreAll()
+        return system.current(switched.id)?.id == switched.original
+    }
+
+    /// Зміна екранів, пробудження: повернути режим, якщо минулого разу не вдалося.
+    func retryDisplayMode() { updateDisplayMode() }
+
+    /// Екран блокування чи інший користувач (`true`) і повернення (`false`).
+    private(set) var systemAway = false
+    func setSystemAway(_ away: Bool) {
+        guard away != systemAway else { return }
+        systemAway = away
+        updateSystemKeys()
+        updateDisplayMode()
+    }
+
+    @objc func toggleDisplaySwitching(_: Any?) {
+        captureStore.set(!switchesDisplay, forKey: Self.switchDisplayKey)
+        StreamLog.shared.write(switchesDisplay ? "роздільність екрана Mac перемикається на весь екран" : "роздільність екрана Mac не перемикається")
+        updateDisplayMode()
+    }
+
     /// Вихід із програми: повернути все, що забрали на час сеансу.
     func restoreSessionHolds() {
         restoreSystemKeys()
-        if let switched = switchedDisplay {
-            switchedDisplay = nil
-            _ = Self.displaySystem.apply(switched.id, switched.original)
-        }
+        if let switched = switchedDisplay, restore(switched, Self.displaySystem) { switchedDisplay = nil }
     }
 
     /// Порожньо — 1:1 (до пікселя); інакше «масштаб ×1,34».
@@ -533,7 +660,9 @@ class StreamWindow: NSWindow, NSWindowDelegate {
 
     private func showPanel() {
         hideTimer?.invalidate()
-        hideTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in MainActor.assumeIsolated { self?.hidePanel() } }
+        hideTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { if self?.panel.showsFiles != true { self?.hidePanel() } }  // прогрес файлів — видно, доки йде
+        }
         guard panel.isHidden else { return }
         panel.isHidden = false
         updatePanel()
@@ -589,6 +718,12 @@ class StreamWindow: NSWindow, NSWindowDelegate {
     /// Під’єднали чи від’єднали монітор, закрили кришку, змінили масштаб: вікно займає новий екран цілком, а спосіб
     /// вибирається заново. Зі схованим вікном чи з іншою програмою попереду спосіб зміниться після повернення.
     @objc func screensChanged() {
+        updateDisplayMode()  // повернути режим, якщо минулого разу екран зник
+        if mode == .window, let saved = placeAfterRestore {
+            // Щойно повернули режим екрана: тепер розміри екранів справжні — місце вікна рахуємо ще раз.
+            placeAfterRestore = nil
+            setFrame(reachable(saved), display: true)
+        }
         guard mode != .window, let area = currentScreen else { return }
         let cover = Self.needsCover(wanted, safeTop: area.safeTop)
         if mode == .cover {
@@ -621,11 +756,19 @@ class StreamWindow: NSWindow, NSWindowDelegate {
     /// Звичайне вікно на колишньому місці; на екран не виводить.
     private func uncover() {
         coverSystemBars(false)
+        let switched = switchedDisplay != nil
         mode = .window
         styleMask = Self.windowStyle
         contentAspectRatio = view.streamSize
-        if let windowedFrame { setFrame(reachable(windowedFrame), display: true) }
+        if let windowedFrame {
+            setFrame(reachable(windowedFrame), display: true)
+            // Режим екрана щойно повернуто, а AppKit дізнається про це пізніше (`didChangeScreenParameters`).
+            if switched, switchedDisplay == nil { placeAfterRestore = windowedFrame }
+        }
     }
+
+    /// Звичайне вікно після повернення режиму екрана: поставити на місце, коли AppKit оновить екрани.
+    private var placeAfterRestore: NSRect?
 
     private static let windowStyle: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
 
@@ -707,6 +850,10 @@ class StreamWindow: NSWindow, NSWindowDelegate {
     }
     override func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(actualSize(_:)) { return mode == .window && isOpen }
+        if item.action == #selector(toggleDisplaySwitching(_:)) {
+            item.state = switchesDisplay ? .on : .off
+            return true
+        }
         if mode == .cover, [#selector(performClose(_:)), #selector(performMiniaturize(_:)), #selector(toggleFullScreen(_:))].contains(item.action) { return true }
         return super.validateMenuItem(item)
     }

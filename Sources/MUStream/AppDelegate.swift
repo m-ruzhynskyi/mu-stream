@@ -15,8 +15,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var lines = LineBuffer()
     private let output = ControlOutput(.standardOutput)
     private var lastHost = "", lastSettings = StreamSettings()
+    /// Збережені ПК окремої MU Stream; під керуванням Mac Utils не показується й не змінюється.
+    private var book: HostBook?
     /// Іде «Завершити сеанс на ПК»: закрите вікно ще не кінець, Mac Utils не має завершувати MU Stream.
     private var quittingOnPC = false
+    private var signalSources: [any DispatchSourceSignal] = []
     /// Останні адреса й параметри прототипу.
     private let defaults = UserDefaults.standard
 
@@ -25,13 +28,34 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_: Notification) {
         StreamLog.shared.start()
         // Попередній запуск міг упасти, поки сполучення мови були в нас: повернути macOS ті, що ввімкнені в налаштуваннях.
-        SystemHotKeys.give(SystemHotKeys.enabledInSettings())
+        SystemHotKeys.restoreAfterExit()
+        // SIGTERM (Mac Utils завершує процес, що не вийшов сам) і SIGINT оминають `applicationShouldTerminate`:
+        // сполучення мови й ⌥⌘D та режим екрана повертаємо тут, потім вихід.
+        for number in [SIGTERM, SIGINT] {
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler { [weak self] in
+                MainActor.assumeIsolated {
+                    StreamLog.shared.write("сигнал \(number): повертаю сполучення й режим екрана, виходжу")
+                    self?.streamWindow.restoreSessionHolds()
+                    exit(0)
+                }
+            }
+            source.resume()
+            signalSources.append(source)
+        }
         NSApp.mainMenu = Self.menu()
         lastHost = defaults.string(forKey: "host") ?? ""
         // Остання вибрана роздільність; уперше — рідна роздільність панелі.
         lastSettings = defaults.data(forKey: "settings").flatMap { try? JSONDecoder().decode(StreamSettings.self, from: $0) } ?? Self.firstSettings()
         do {
-            let session = StreamSession(store: try HostStore())
+            let store = try HostStore()
+            let session = StreamSession(store: store)
+            if !controlled {
+                book = HostBook(store: store, saved: defaults.data(forKey: "hosts"), lastHost: lastHost, lastSettings: lastSettings) { [defaults] in
+                    defaults.set($0, forKey: "hosts")
+                }
+            }
             session.onState = { [weak self] in self?.changed($0) }
             session.onStats = { [weak self] in
                 self?.streamWindow.show($0)
@@ -60,17 +84,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             DistributedNotificationCenter.default().addObserver(self, selector: #selector(systemNeedsCursor), name: Notification.Name(name), object: nil,
                                                                 suspensionBehavior: .deliverImmediately)
         }
+        // Екран блокування й інший користувач: сполучення мови й режим екрана — знову macOS (пароль набирають її мовою).
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(systemAway), name: Notification.Name("com.apple.screenIsLocked"), object: nil,
+                                                            suspensionBehavior: .deliverImmediately)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(systemBack), name: Notification.Name("com.apple.screenIsUnlocked"), object: nil,
+                                                            suspensionBehavior: .deliverImmediately)
+        workspace.addObserver(self, selector: #selector(systemAway), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(systemBack), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        // Невдале повернення режиму екрана (екран зник) — ще раз, коли екрани повернуться.
+        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification] {
+            workspace.addObserver(self, selector: #selector(retryDisplayMode), name: name, object: nil)
+        }
         if controlled {
             report(.hello)
             readCommands()
         } else if let i = arguments.firstIndex(of: "--connect"), arguments.indices.contains(i + 1) {
-            connect(arguments[i + 1], lastSettings)
+            connect(arguments[i + 1], book?.list.host(arguments[i + 1])?.settings ?? lastSettings)
         } else {
             showConnect()
         }
     }
 
     @objc private func systemNeedsCursor() { streamWindow.systemNeedsCursor() }
+    @objc private func systemAway() { streamWindow.setSystemAway(true) }
+    @objc private func systemBack() { streamWindow.setSystemAway(false) }
+    @objc private func retryDisplayMode() { streamWindow.retryDisplayMode() }
     @objc private func spaceChanged() { streamWindow.spaceChanged() }
 
     // MARK: Вікна
@@ -79,13 +117,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let window = ConnectWindow()
         window.center()
         window.onConnect = { [weak self] host, settings in self?.connect(host, settings) }
-        window.onForget = { [weak self] host in try? self?.session?.forget(host: host) }
+        window.onAdd = { [weak self] address, name in
+            guard let self else { return }
+            book?.add(address, name: name, fallback: lastSettings)
+        }
+        window.onRename = { [weak self] in self?.book?.rename($0, to: $1) }
+        window.onDelete = { [weak self] address in
+            guard let self else { return }
+            do { try book?.remove(address) } catch { StreamLog.shared.write("ключ зв’язування не видалено: \(error)") }
+            // Старі ключі (для попередніх збірок) — на той ПК, що тепер останній.
+            if SavedHosts.same(lastHost, address) {
+                lastHost = book?.list.last?.address ?? ""
+                defaults.set(lastHost, forKey: "host")
+            }
+        }
         return window
     }
 
     private func makeStreamWindow() -> StreamWindow {
         let window = newStreamWindow()
         window.onDisconnect = { [weak self] in self?.disconnectPressed() }
+        // Файли з Finder — лише під керуванням Mac Utils: передає вона.
+        window.acceptsFiles = controlled
+        window.onFiles = { [weak self] in self?.report($0) }
         window.onRetry = { [weak self] in
             guard let self else { return }
             session?.start(host: lastHost, settings: lastSettings)
@@ -104,7 +158,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func activateApp() { NSApp.activate() }
 
     func showConnect() {
-        connectWindow.fill(host: lastHost, settings: lastSettings)
+        if let book {
+            book.refresh(settings: lastSettings)
+            connectWindow.show(book.list) { [book] address in
+                let host = book.pairing(address)
+                return ConnectWindow.Pairing(paired: host != nil, date: host?.paired, name: host?.name ?? "")
+            }
+        } else {
+            // Файл зв’язування пошкоджено (причина — у заголовку): лише остання адреса, нічого не записуємо.
+            connectWindow.show(SavedHosts.migrate(lastHost: lastHost, lastSettings: lastSettings, paired: [], now: Date())) { _ in
+                ConnectWindow.Pairing(paired: false, date: nil, name: "")
+            }
+        }
         connectWindow.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
@@ -123,6 +188,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         (lastHost, lastSettings) = (host, settings)
         if !controlled {
+            book?.used(host, settings: settings)
             defaults.set(host, forKey: "host")
             defaults.set(try? JSONEncoder().encode(settings), forKey: "settings")
         }
@@ -275,6 +341,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         case .disconnect: disconnect()
         case .show: showCurrent()
         case .quit: NSApp.terminate(nil)
+        case let .filesTarget(on, text, session):
+            guard session == nil || session == sessionID else { return }
+            streamWindow.filesTarget(on: on, text: text)
+        case let .filesProgress(text, fraction, cancel, session):
+            guard session == nil || session == sessionID else { return }
+            streamWindow.filesProgress(text: text, fraction: fraction, cancel: cancel)
         }
     }
 
@@ -322,6 +394,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         window.addItem(withTitle: "Повний екран", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "")
         // Без клавіші: під час сеансу клавіші йдуть на ПК.
         window.addItem(withTitle: "Реальний розмір (1:1)", action: #selector(StreamWindow.actualSize(_:)), keyEquivalent: "")
+        window.addItem(withTitle: "Перемикати роздільність екрана Mac", action: #selector(StreamWindow.toggleDisplaySwitching(_:)), keyEquivalent: "")
         for menu in [app, edit, window] {
             let item = NSMenuItem()
             item.submenu = menu
